@@ -1,3 +1,4 @@
 *.exe
 *.o
 csopesy-log.txt
+csopesy-backing-store.txt

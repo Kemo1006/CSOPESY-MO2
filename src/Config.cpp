@@ -26,6 +26,15 @@ bool parseNumber(const std::string& key, const std::string& value, uint64_t low,
     return true;
 }
 
+bool parseMemory(const std::string& key, const std::string& value, uint64_t& out, std::string& error) {
+    if (!parseNumber(key, value, MIN_MEMORY_SIZE, MAX_MEMORY_SIZE, out, error)) return false;
+    if (!isValidMemorySize(out)) {
+        error = "\"" + key + "\" must be a power of 2, got " + value + ".";
+        return false;
+    }
+    return true;
+}
+
 std::string stripQuotes(const std::string& value) {
     if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
         return value.substr(1, value.size() - 2);
@@ -75,6 +84,14 @@ bool Config::load(const std::string& path, Config& out, std::string& error) {
         } else if (key == "delay-per-exec" || key == "delays-per-exec") {
             // The specs' table says "delays-per-exec"; its sample file says "delay-per-exec".
             if (!parseNumber(key, value, 0, TWO_POW_32, config.delayPerExec, error)) return false;
+        } else if (key == "max-overall-mem") {
+            if (!parseMemory(key, value, config.maxOverallMem, error)) return false;
+        } else if (key == "mem-per-frame") {
+            if (!parseMemory(key, value, config.memPerFrame, error)) return false;
+        } else if (key == "min-mem-per-proc") {
+            if (!parseMemory(key, value, config.minMemPerProc, error)) return false;
+        } else if (key == "max-mem-per-proc") {
+            if (!parseMemory(key, value, config.maxMemPerProc, error)) return false;
         } else {
             error = "Unknown parameter \"" + key + "\".";
             return false;
@@ -86,7 +103,22 @@ bool Config::load(const std::string& path, Config& out, std::string& error) {
                 std::to_string(config.maxIns) + ").";
         return false;
     }
+    if (config.minMemPerProc > config.maxMemPerProc) {
+        error = "\"min-mem-per-proc\" (" + std::to_string(config.minMemPerProc) +
+                ") cannot be greater than \"max-mem-per-proc\" (" + std::to_string(config.maxMemPerProc) + ").";
+        return false;
+    }
+    if (config.memPerFrame > config.maxOverallMem) {
+        error = "\"mem-per-frame\" (" + std::to_string(config.memPerFrame) +
+                ") cannot be greater than \"max-overall-mem\" (" + std::to_string(config.maxOverallMem) + ").";
+        return false;
+    }
 
     out = config;
     return true;
+}
+
+bool isValidMemorySize(uint64_t bytes) {
+    bool powerOfTwo = bytes != 0 && (bytes & (bytes - 1)) == 0;
+    return powerOfTwo && bytes >= MIN_MEMORY_SIZE && bytes <= MAX_MEMORY_SIZE;
 }

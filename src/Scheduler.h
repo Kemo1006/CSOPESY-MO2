@@ -13,6 +13,7 @@
 
 #include "Config.h"
 #include "EmulatedProcess.h"
+#include "MemoryManager.h"
 
 // Real-time CPU scheduler. A clock thread advances the CPU tick counter and
 // one worker thread per core executes its assigned process once per tick.
@@ -32,9 +33,12 @@ public:
 
     const Config& config() const { return config_; }
 
-    // Creates a process with random instructions and puts it in the ready
-    // queue. Returns nullptr if the name is already taken.
-    std::shared_ptr<Process> createProcess(const std::string& name);
+    // Creates a process with `memoryBytes` of memory and puts it in the ready
+    // queue, running random instructions or the given program. Returns nullptr
+    // if the name is already taken.
+    std::shared_ptr<Process> createProcess(const std::string& name, uint64_t memoryBytes);
+    std::shared_ptr<Process> createProcess(const std::string& name, uint64_t memoryBytes,
+                                           std::vector<Instruction> program);
     std::shared_ptr<Process> findProcess(const std::string& name) const;
 
     // Return false if batch generation was already in the requested state.
@@ -43,6 +47,10 @@ public:
 
     // CPU utilization, cores used/available, running and finished processes.
     std::string utilizationReport() const;
+    // "process-smi": summarized CPU/memory utilization and memory per process.
+    std::string processSmiReport() const;
+    // "vmstat": detailed memory, CPU tick and paging statistics.
+    std::string vmstatReport() const;
 
 private:
     struct Core {
@@ -53,13 +61,17 @@ private:
     void clockLoop();
     void coreLoop(uint32_t coreId);
 
-    std::shared_ptr<Process> admitLocked(const std::string& name);
+    std::shared_ptr<Process> admitLocked(const std::string& name, uint64_t memoryBytes,
+                                         std::vector<Instruction> program);
     void generateBatchProcessLocked();
     void collectCoreResultsLocked();
+    void countCoreTicksLocked();
     void wakeSleepersLocked();
     void dispatchLocked();
+    size_t coresInUseLocked() const;
 
     const Config config_;
+    MemoryManager memory_;  // outlives every Process, which holds a reference to it
 
     mutable std::mutex mutex_;
     std::unordered_map<std::string, std::shared_ptr<Process>> processes_;
@@ -73,6 +85,9 @@ private:
     uint64_t nextBatchNumber_ = 1;
 
     uint64_t cpuTicks_ = 0;  // only touched by the clock thread
+    // Per-core tick counts for vmstat, guarded by mutex_.
+    uint64_t activeCoreTicks_ = 0;  // a core was running a process
+    uint64_t idleCoreTicks_ = 0;    // a core had no process
     std::barrier<> tickBarrier_;
     std::atomic<bool> generating_{false};
     std::atomic<bool> stopRequested_{false};

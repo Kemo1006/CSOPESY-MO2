@@ -15,7 +15,8 @@ public:
 private:
     void printHeader() const;
     void initialize();
-    void handleScreen(const std::vector<std::string>& args);
+    void handleScreen(const std::vector<std::string>& args, const std::string& line);
+    void createUserProcess(const std::string& line);
     void attachScreen(const std::shared_ptr<Process>& process);
     void printProcessInfo(const Process& process) const;
     void reportUtil() const;

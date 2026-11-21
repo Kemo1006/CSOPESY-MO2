@@ -8,7 +8,9 @@
 
 namespace util {
 
-std::string formatTimestamp(std::chrono::system_clock::time_point timePoint) {
+namespace {
+
+std::string formatLocal(std::chrono::system_clock::time_point timePoint, const char* format) {
     std::time_t time = std::chrono::system_clock::to_time_t(timePoint);
     std::tm local{};
 #ifdef _WIN32
@@ -17,8 +19,18 @@ std::string formatTimestamp(std::chrono::system_clock::time_point timePoint) {
     localtime_r(&time, &local);
 #endif
     char buffer[32];
-    std::strftime(buffer, sizeof(buffer), "%m/%d/%Y %I:%M:%S%p", &local);
+    std::strftime(buffer, sizeof(buffer), format, &local);
     return buffer;
+}
+
+}  // namespace
+
+std::string formatTimestamp(std::chrono::system_clock::time_point timePoint) {
+    return formatLocal(timePoint, "%m/%d/%Y %I:%M:%S%p");
+}
+
+std::string formatTime(std::chrono::system_clock::time_point timePoint) {
+    return formatLocal(timePoint, "%H:%M:%S");
 }
 
 void clearScreen() {

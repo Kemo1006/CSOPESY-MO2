@@ -20,12 +20,25 @@ constexpr uint64_t CPU_TICKS_PER_BATCH_TICK = 10;
 constexpr size_t MAX_WAITING_LISTED = 20;
 
 const std::string DIVIDER = "--------------------------------------";
+const std::string SMI_DIVIDER = "--------------------------------------------";
+const std::string SMI_DOUBLE_DIVIDER = "============================================";
+
+const std::string BACKING_STORE_FILE = "csopesy-backing-store.txt";
 
 std::string batchProcessName(uint64_t number) {
     return (number < 10 ? "p0" : "p") + std::to_string(number);
 }
 
-std::string formatUtilization(size_t used, size_t total) {
+// Rolls a memory size M in [low, high] that stays a power of 2.
+uint64_t rollMemorySize(uint64_t low, uint64_t high) {
+    int lowExponent = 0;
+    int highExponent = 0;
+    while ((1ULL << lowExponent) < low) ++lowExponent;
+    while ((1ULL << highExponent) < high) ++highExponent;
+    return 1ULL << util::randomRange(lowExponent, highExponent);
+}
+
+std::string formatUtilization(uint64_t used, uint64_t total) {
     double percent = 100.0 * static_cast<double>(used) / static_cast<double>(total);
     std::ostringstream out;
     if (used * 100 % total == 0) {
@@ -39,7 +52,10 @@ std::string formatUtilization(size_t used, size_t total) {
 }  // namespace
 
 Scheduler::Scheduler(const Config& config)
-    : config_(config), cores_(config.numCpu), tickBarrier_(static_cast<std::ptrdiff_t>(config.numCpu) + 1) {}
+    : config_(config),
+      memory_(config.maxOverallMem, config.memPerFrame, BACKING_STORE_FILE),
+      cores_(config.numCpu),
+      tickBarrier_(static_cast<std::ptrdiff_t>(config.numCpu) + 1) {}
 
 Scheduler::~Scheduler() {
     shutdown();
@@ -63,14 +79,25 @@ void Scheduler::shutdown() {
         }
     }
     coreThreads_.clear();
+    memory_.flushBackingStore();
 }
 
-std::shared_ptr<Process> Scheduler::createProcess(const std::string& name) {
+std::shared_ptr<Process> Scheduler::createProcess(const std::string& name, uint64_t memoryBytes) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (processes_.count(name) > 0) {
         return nullptr;
     }
-    return admitLocked(name);
+    uint64_t length = util::randomRange(config_.minIns, config_.maxIns);
+    return admitLocked(name, memoryBytes, generateProgram(name, length, memoryBytes));
+}
+
+std::shared_ptr<Process> Scheduler::createProcess(const std::string& name, uint64_t memoryBytes,
+                                                  std::vector<Instruction> program) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (processes_.count(name) > 0) {
+        return nullptr;
+    }
+    return admitLocked(name, memoryBytes, std::move(program));
 }
 
 std::shared_ptr<Process> Scheduler::findProcess(const std::string& name) const {
@@ -136,12 +163,66 @@ std::string Scheduler::utilizationReport() const {
 
     out << "\nFinished processes:\n";
     for (const auto& process : finished_) {
+        // A process shut down by a memory access violation stops before its last instruction.
+        bool terminated = process->state == ProcessState::Terminated;
         out << std::left << std::setw(static_cast<int>(nameWidth)) << process->name() << "("
-            << util::formatTimestamp(process->finishedAt) << ")   Finished     " << process->totalInstructions()
-            << " / " << process->totalInstructions() << "\n";
+            << util::formatTimestamp(process->finishedAt) << ")   " << std::setw(13)
+            << (terminated ? "Terminated" : "Finished") << process->executedInstructions() << " / "
+            << process->totalInstructions() << "\n";
     }
     out << DIVIDER << "\n";
     return out.str();
+}
+
+std::string Scheduler::processSmiReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t total = memory_.totalBytes();
+    uint64_t used = memory_.usedBytes();
+
+    std::ostringstream out;
+    out << SMI_DIVIDER << "\n";
+    out << "| PROCESS-SMI V01.00 Driver Version: 01.00 |\n";
+    out << SMI_DIVIDER << "\n";
+    out << "CPU-Util: " << formatUtilization(coresInUseLocked(), cores_.size()) << "\n";
+    out << "Memory Usage: " << used << "B / " << total << "B\n";
+    out << "Memory Util: " << formatUtilization(used, total) << "\n";
+    out << "\n" << SMI_DOUBLE_DIVIDER << "\n";
+    out << "Running processes and memory usage:\n";
+    out << SMI_DIVIDER << "\n";
+    for (const MemoryManager::ProcessUsage& usage : memory_.residentProcesses()) {
+        out << usage.name << " " << usage.residentBytes << "B\n";
+    }
+    out << SMI_DIVIDER << "\n";
+    return out.str();
+}
+
+std::string Scheduler::vmstatReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t total = memory_.totalBytes();
+    uint64_t used = memory_.usedBytes();
+    size_t active = coresInUseLocked();
+    size_t inactive = readyQueue_.size() + sleeping_.size();
+
+    std::ostringstream out;
+    auto line = [&out](uint64_t value, const std::string& label) {
+        out << std::right << std::setw(12) << value << " " << label << "\n";
+    };
+    line(total, "B total memory");
+    line(used, "B used memory");
+    line(total - used, "B free memory");
+    line(active, "active processes");
+    line(inactive, "inactive processes");
+    line(idleCoreTicks_, "idle cpu ticks");
+    line(activeCoreTicks_, "active cpu ticks");
+    line(idleCoreTicks_ + activeCoreTicks_, "total cpu ticks");
+    line(memory_.pagesPagedIn(), "pages paged in");
+    line(memory_.pagesPagedOut(), "pages paged out");
+    return out.str();
+}
+
+size_t Scheduler::coresInUseLocked() const {
+    return static_cast<size_t>(
+        std::count_if(cores_.begin(), cores_.end(), [](const Core& core) { return core.process != nullptr; }));
 }
 
 void Scheduler::clockLoop() {
@@ -160,15 +241,19 @@ void Scheduler::clockLoop() {
         tickBarrier_.arrive_and_wait();  // cores execute this tick
         tickBarrier_.arrive_and_wait();  // all cores are done
 
-        std::lock_guard<std::mutex> lock(mutex_);
-        collectCoreResultsLocked();
-        // With a frequency of 1, a new process is generated at the end of every batch tick
-        // (CPU_TICKS_PER_BATCH_TICK CPU cycles).
-        if (generating_ && cpuTicks_ % (config_.batchProcessFreq * CPU_TICKS_PER_BATCH_TICK) == 0) {
-            generateBatchProcessLocked();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            countCoreTicksLocked();
+            collectCoreResultsLocked();
+            // With a frequency of 1, a new process is generated at the end of every batch tick
+            // (CPU_TICKS_PER_BATCH_TICK CPU cycles).
+            if (generating_ && cpuTicks_ % (config_.batchProcessFreq * CPU_TICKS_PER_BATCH_TICK) == 0) {
+                generateBatchProcessLocked();
+            }
+            wakeSleepersLocked();
+            dispatchLocked();
         }
-        wakeSleepersLocked();
-        dispatchLocked();
+        memory_.flushBackingStore();  // keep csopesy-backing-store.txt current
     }
 }
 
@@ -186,9 +271,13 @@ void Scheduler::coreLoop(uint32_t coreId) {
     }
 }
 
-std::shared_ptr<Process> Scheduler::admitLocked(const std::string& name) {
-    uint64_t length = util::randomRange(config_.minIns, config_.maxIns);
-    auto process = std::make_shared<Process>(nextPid_++, name, generateProgram(name, length));
+std::shared_ptr<Process> Scheduler::admitLocked(const std::string& name, uint64_t memoryBytes,
+                                                std::vector<Instruction> program) {
+    int pid = nextPid_++;
+    // Only the page table is set up here; frames are allocated by page faults
+    // once the process runs on a CPU core.
+    memory_.registerProcess(pid, name, memoryBytes);
+    auto process = std::make_shared<Process>(pid, name, memoryBytes, std::move(program), memory_);
     processes_.emplace(name, process);
     readyQueue_.push_back(process);
     return process;
@@ -199,7 +288,16 @@ void Scheduler::generateBatchProcessLocked() {
     do {
         name = batchProcessName(nextBatchNumber_++);
     } while (processes_.count(name) > 0);
-    admitLocked(name);
+    uint64_t memoryBytes = rollMemorySize(config_.minMemPerProc, config_.maxMemPerProc);
+    uint64_t length = util::randomRange(config_.minIns, config_.maxIns);
+    admitLocked(name, memoryBytes, generateProgram(name, length, memoryBytes));
+}
+
+void Scheduler::countCoreTicksLocked() {
+    // Busy-waiting on delay-per-exec keeps the process on the core, so it counts as active.
+    size_t active = coresInUseLocked();
+    activeCoreTicks_ += active;
+    idleCoreTicks_ += cores_.size() - active;
 }
 
 void Scheduler::collectCoreResultsLocked() {
@@ -215,6 +313,13 @@ void Scheduler::collectCoreResultsLocked() {
                 process->state = ProcessState::Finished;
                 process->finishedAt = Process::Clock::now();
                 finished_.push_back(process);
+                memory_.releaseProcess(process->id());
+                break;
+            case TickResult::Kind::AccessViolation:
+                process->state = ProcessState::Terminated;
+                process->finishedAt = Process::Clock::now();
+                finished_.push_back(process);
+                memory_.releaseProcess(process->id());
                 break;
             case TickResult::Kind::Sleep:
                 // Executed SLEEP(X) this tick; it sits out the next X ticks.

@@ -1,5 +1,7 @@
 #include "Console.h"
 
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -11,7 +13,9 @@ namespace {
 const std::string PROMPT = "root:\\> ";
 const std::string CONFIG_FILE = "config.txt";
 const std::string LOG_FILE = "csopesy-log.txt";
-const std::string LAST_UPDATED = "10-24-2026";
+const std::string LAST_UPDATED = "11-21-2026";
+constexpr size_t MIN_USER_INSTRUCTIONS = 1;
+constexpr size_t MAX_USER_INSTRUCTIONS = 50;
 
 const std::vector<std::string> DEVELOPERS = {
     "Colcol, Llandro Massimo",
@@ -30,6 +34,41 @@ const std::vector<std::vector<std::string>> BANNER_GLYPHS = {
 };
 
 const std::string DIVIDER = "-----------------------------------------------------";
+
+// A process memory size: a power of 2 in [2^6, 2^16] bytes.
+bool parseMemorySize(const std::string& text, uint64_t& out) {
+    if (text.empty() || text.size() > 6 ||
+        !std::all_of(text.begin(), text.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        return false;
+    }
+    out = std::stoull(text);
+    return isValidMemorySize(out);
+}
+
+// Reads the whitespace-separated token starting at or after `pos`.
+std::string nextToken(const std::string& line, size_t& pos) {
+    size_t start = line.find_first_not_of(" \t", pos);
+    if (start == std::string::npos) {
+        pos = line.size();
+        return "";
+    }
+    size_t end = line.find_first_of(" \t", start);
+    if (end == std::string::npos) end = line.size();
+    pos = end;
+    return line.substr(start, end - start);
+}
+
+// Turns \" into " and \\ into \.
+std::string unescape(const std::string& text) {
+    std::string result;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1 < text.size() && (text[i + 1] == '"' || text[i + 1] == '\\')) {
+            ++i;
+        }
+        result += text[i];
+    }
+    return result;
+}
 
 }  // namespace
 
@@ -62,7 +101,11 @@ void Console::run() {
         }
 
         if (command == "screen") {
-            handleScreen(args);
+            handleScreen(args, line);
+        } else if (command == "process-smi") {
+            std::cout << scheduler_->processSmiReport();
+        } else if (command == "vmstat") {
+            std::cout << scheduler_->vmstatReport();
         } else if (command == "scheduler-start") {
             if (scheduler_->startGenerating()) {
                 std::cout << "Scheduler started. Generating dummy processes...\n";
@@ -128,17 +171,26 @@ void Console::initialize() {
               << "  batch-process-freq " << config.batchProcessFreq << "\n"
               << "  min-ins " << config.minIns << "\n"
               << "  max-ins " << config.maxIns << "\n"
-              << "  delay-per-exec " << config.delayPerExec << "\n";
+              << "  delay-per-exec " << config.delayPerExec << "\n"
+              << "  max-overall-mem " << config.maxOverallMem << "\n"
+              << "  mem-per-frame " << config.memPerFrame << "\n"
+              << "  min-mem-per-proc " << config.minMemPerProc << "\n"
+              << "  max-mem-per-proc " << config.maxMemPerProc << "\n";
 }
 
-void Console::handleScreen(const std::vector<std::string>& args) {
+void Console::handleScreen(const std::vector<std::string>& args, const std::string& line) {
     if (args.size() == 2 && args[1] == "-ls") {
         std::cout << scheduler_->utilizationReport() << "\n";
         return;
     }
 
-    if (args.size() == 3 && args[1] == "-s") {
-        std::shared_ptr<Process> process = scheduler_->createProcess(args[2]);
+    if (args.size() == 4 && args[1] == "-s") {
+        uint64_t memoryBytes = 0;
+        if (!parseMemorySize(args[3], memoryBytes)) {
+            std::cout << "invalid memory allocation\n";
+            return;
+        }
+        std::shared_ptr<Process> process = scheduler_->createProcess(args[2], memoryBytes);
         if (!process) {
             std::cout << "Process " << args[2] << " already exists.\n";
             return;
@@ -147,8 +199,19 @@ void Console::handleScreen(const std::vector<std::string>& args) {
         return;
     }
 
+    if (args.size() >= 2 && args[1] == "-c") {
+        createUserProcess(line);
+        return;
+    }
+
     if (args.size() == 3 && args[1] == "-r") {
         std::shared_ptr<Process> process = scheduler_->findProcess(args[2]);
+        if (process && process->hasAccessViolation()) {
+            std::cout << "Process " << args[2] << " shut down due to memory access violation error that occurred at "
+                      << util::formatTime(process->violationTime()) << ". "
+                      << formatAddress(process->violationAddress()) << " invalid.\n";
+            return;
+        }
         if (!process || process->isFinished()) {
             std::cout << "Process " << args[2] << " not found.\n";
             return;
@@ -158,9 +221,51 @@ void Console::handleScreen(const std::vector<std::string>& args) {
     }
 
     std::cout << "Usage:\n"
-              << "  screen -s <process name>   Create a new process and attach to its screen\n"
-              << "  screen -r <process name>   Reattach to a running process's screen\n"
-              << "  screen -ls                 List CPU utilization and running/finished processes\n";
+              << "  screen -s <process name> <memory size>   Create a new process and attach to its screen\n"
+              << "  screen -c <process name> <memory size> \"<instructions>\"\n"
+              << "                                           Create a process running 1-50 ';'-separated "
+                 "instructions\n"
+              << "  screen -r <process name>                 Reattach to a running process's screen\n"
+              << "  screen -ls                               List CPU utilization and running/finished "
+                 "processes\n";
+}
+
+// screen -c <process_name> <process_memory_size> "<instructions>"
+void Console::createUserProcess(const std::string& line) {
+    size_t pos = 0;
+    nextToken(line, pos);  // "screen"
+    nextToken(line, pos);  // "-c"
+    std::string name = nextToken(line, pos);
+    std::string memoryText = nextToken(line, pos);
+    std::string quoted = util::trim(line.substr(pos));
+
+    if (name.empty() || memoryText.empty() || quoted.size() < 2 || quoted.front() != '"' || quoted.back() != '"') {
+        std::cout << "invalid command\n";
+        return;
+    }
+    uint64_t memoryBytes = 0;
+    if (!parseMemorySize(memoryText, memoryBytes)) {
+        std::cout << "invalid memory allocation\n";
+        return;
+    }
+
+    std::vector<Instruction> program;
+    std::string error;
+    if (!parseProgram(unescape(quoted.substr(1, quoted.size() - 2)), program, error)) {
+        std::cout << "invalid command: " << error << "\n";
+        return;
+    }
+    if (program.size() < MIN_USER_INSTRUCTIONS || program.size() > MAX_USER_INSTRUCTIONS) {
+        std::cout << "invalid command: " << program.size() << " instructions given, expected "
+                  << MIN_USER_INSTRUCTIONS << " - " << MAX_USER_INSTRUCTIONS << "\n";
+        return;
+    }
+
+    if (!scheduler_->createProcess(name, memoryBytes, std::move(program))) {
+        std::cout << "Process " << name << " already exists.\n";
+        return;
+    }
+    std::cout << "Process " << name << " created with " << memoryBytes << " bytes of memory.\n";
 }
 
 void Console::attachScreen(const std::shared_ptr<Process>& process) {
