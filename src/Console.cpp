@@ -102,11 +102,13 @@ void Console::run() {
 
         if (command == "screen") {
             handleScreen(args, line);
+        } else if (command == "screen-ls") {
+            std::cout << scheduler_->utilizationReport() << "\n";
         } else if (command == "process-smi") {
             std::cout << scheduler_->processSmiReport();
         } else if (command == "vmstat") {
             std::cout << scheduler_->vmstatReport();
-        } else if (command == "scheduler-start") {
+        } else if (command == "scheduler-start" || command == "scheduler-test") {
             if (scheduler_->startGenerating()) {
                 std::cout << "Scheduler started. Generating dummy processes...\n";
             } else {
@@ -212,7 +214,7 @@ void Console::handleScreen(const std::vector<std::string>& args, const std::stri
                       << formatAddress(process->violationAddress()) << " invalid.\n";
             return;
         }
-        if (!process || process->isFinished()) {
+        if (!process || (process->isFinished() && !process->isCustomProcess())) {
             std::cout << "Process " << args[2] << " not found.\n";
             return;
         }
@@ -230,22 +232,36 @@ void Console::handleScreen(const std::vector<std::string>& args, const std::stri
                  "processes\n";
 }
 
-// screen -c <process_name> <process_memory_size> "<instructions>"
+// screen -c <process_name> [<process_memory_size>] "<instructions>"
 void Console::createUserProcess(const std::string& line) {
     size_t pos = 0;
     nextToken(line, pos);  // "screen"
     nextToken(line, pos);  // "-c"
     std::string name = nextToken(line, pos);
-    std::string memoryText = nextToken(line, pos);
-    std::string quoted = util::trim(line.substr(pos));
+    std::string rest = util::trim(line.substr(pos));
 
-    if (name.empty() || memoryText.empty() || quoted.size() < 2 || quoted.front() != '"' || quoted.back() != '"') {
-        std::cout << "invalid command\n";
-        return;
-    }
     uint64_t memoryBytes = 0;
-    if (!parseMemorySize(memoryText, memoryBytes)) {
-        std::cout << "invalid memory allocation\n";
+    bool allowOvercommit = false;
+    std::string quoted;
+    if (!rest.empty() && rest.front() == '"') {
+        memoryBytes = std::max<uint64_t>(scheduler_->rollDefaultMemorySize(), 2048);
+        allowOvercommit = true;
+        quoted = rest;
+    } else {
+        std::string memoryText = nextToken(line, pos);
+        quoted = util::trim(line.substr(pos));
+        if (name.empty() || memoryText.empty() || quoted.size() < 2 || quoted.front() != '"' || quoted.back() != '"') {
+            std::cout << "invalid command\n";
+            return;
+        }
+        if (!parseMemorySize(memoryText, memoryBytes)) {
+            std::cout << "invalid memory allocation\n";
+            return;
+        }
+    }
+
+    if (name.empty() || quoted.size() < 2 || quoted.front() != '"' || quoted.back() != '"') {
+        std::cout << "invalid command\n";
         return;
     }
 
@@ -261,7 +277,7 @@ void Console::createUserProcess(const std::string& line) {
         return;
     }
 
-    if (!scheduler_->createProcess(name, memoryBytes, std::move(program))) {
+    if (!scheduler_->createProcess(name, memoryBytes, std::move(program), true, allowOvercommit)) {
         std::cout << "Process " << name << " already exists.\n";
         return;
     }

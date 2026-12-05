@@ -36,6 +36,9 @@ Operand randomOperand() {
 // Random even address for a uint16 in the process memory, past the 64-byte
 // symbol table when the process has room for it.
 uint64_t randomAddress(uint64_t memoryBytes) {
+    if (memoryBytes < 2) {
+        return 0;
+    }
     uint64_t low = memoryBytes > SYMBOL_TABLE_BYTES ? SYMBOL_TABLE_BYTES : 0;
     return util::randomRange(low / 2, (memoryBytes - 2) / 2) * 2;
 }

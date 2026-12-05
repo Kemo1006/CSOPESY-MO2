@@ -15,10 +15,12 @@ uint16_t clampUint16(int64_t value) {
 }  // namespace
 
 Process::Process(int id, std::string name, uint64_t memoryBytes, std::vector<Instruction> program,
-                 MemoryManager& memory)
+                 MemoryManager& memory, bool customProcess, bool allowOvercommit)
     : id_(id),
       name_(std::move(name)),
       memoryBytes_(memoryBytes),
+      customProcess_(customProcess),
+      allowOvercommit_(allowOvercommit),
       program_(std::move(program)),
       total_(countInstructions(program_)),
       createdAt_(Clock::now()),
@@ -174,7 +176,8 @@ int Process::slotFor(const std::string& name) {
     if (it != symbolTable_.end()) {
         return it->second;
     }
-    if (symbolTable_.size() >= MAX_VARIABLES) {
+    size_t maxSlots = std::min<size_t>(MAX_VARIABLES, static_cast<size_t>(memoryBytes_ / 2));
+    if (symbolTable_.size() >= maxSlots) {
         return -1;  // symbol table full: the declaration is ignored
     }
     int slot = static_cast<int>(symbolTable_.size());

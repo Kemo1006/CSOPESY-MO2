@@ -92,18 +92,23 @@ std::shared_ptr<Process> Scheduler::createProcess(const std::string& name, uint6
 }
 
 std::shared_ptr<Process> Scheduler::createProcess(const std::string& name, uint64_t memoryBytes,
-                                                  std::vector<Instruction> program) {
+                                                  std::vector<Instruction> program, bool customProcess,
+                                                  bool allowOvercommit) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (processes_.count(name) > 0) {
         return nullptr;
     }
-    return admitLocked(name, memoryBytes, std::move(program));
+    return admitLocked(name, memoryBytes, std::move(program), customProcess, allowOvercommit);
 }
 
 std::shared_ptr<Process> Scheduler::findProcess(const std::string& name) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = processes_.find(name);
     return it == processes_.end() ? nullptr : it->second;
+}
+
+uint64_t Scheduler::rollDefaultMemorySize() const {
+    return rollMemorySize(config_.minMemPerProc, config_.maxMemPerProc);
 }
 
 bool Scheduler::startGenerating() {
@@ -176,6 +181,7 @@ std::string Scheduler::utilizationReport() const {
 
 std::string Scheduler::processSmiReport() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    memory_.flushBackingStore();
     uint64_t total = memory_.totalBytes();
     uint64_t used = memory_.usedBytes();
 
@@ -198,6 +204,7 @@ std::string Scheduler::processSmiReport() const {
 
 std::string Scheduler::vmstatReport() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    memory_.flushBackingStore();
     uint64_t total = memory_.totalBytes();
     uint64_t used = memory_.usedBytes();
     size_t active = coresInUseLocked();
@@ -253,7 +260,9 @@ void Scheduler::clockLoop() {
             wakeSleepersLocked();
             dispatchLocked();
         }
-        memory_.flushBackingStore();  // keep csopesy-backing-store.txt current
+        if (cpuTicks_ % 25 == 0) {
+            memory_.flushBackingStore();  // keep csopesy-backing-store.txt current
+        }
     }
 }
 
@@ -272,12 +281,14 @@ void Scheduler::coreLoop(uint32_t coreId) {
 }
 
 std::shared_ptr<Process> Scheduler::admitLocked(const std::string& name, uint64_t memoryBytes,
-                                                std::vector<Instruction> program) {
+                                                std::vector<Instruction> program, bool customProcess,
+                                                bool allowOvercommit) {
     int pid = nextPid_++;
     // Only the page table is set up here; frames are allocated by page faults
     // once the process runs on a CPU core.
     memory_.registerProcess(pid, name, memoryBytes);
-    auto process = std::make_shared<Process>(pid, name, memoryBytes, std::move(program), memory_);
+    auto process = std::make_shared<Process>(pid, name, memoryBytes, std::move(program), memory_, customProcess,
+                                             allowOvercommit);
     processes_.emplace(name, process);
     readyQueue_.push_back(process);
     return process;
@@ -353,16 +364,25 @@ void Scheduler::wakeSleepersLocked() {
 }
 
 void Scheduler::dispatchLocked() {
-    for (size_t i = 0; i < cores_.size() && !readyQueue_.empty(); ++i) {
+    size_t maxActiveCores = std::min<size_t>(cores_.size(), static_cast<size_t>(config_.numFrames()));
+    size_t activeCores = coresInUseLocked();
+    for (size_t i = 0; i < cores_.size() && activeCores < maxActiveCores && !readyQueue_.empty(); ++i) {
         if (cores_[i].process) {
             continue;
         }
-        std::shared_ptr<Process> process = readyQueue_.front();
-        readyQueue_.pop_front();
+        auto it = std::find_if(readyQueue_.begin(), readyQueue_.end(), [this](const auto& process) {
+            return process->allowOvercommit() || process->memoryBytes() <= config_.maxOverallMem;
+        });
+        if (it == readyQueue_.end()) {
+            break;
+        }
+        std::shared_ptr<Process> process = *it;
+        readyQueue_.erase(it);
         process->state = ProcessState::Running;
         process->coreId = static_cast<int>(i);
         process->ticksOnCore = 0;
         cores_[i].process = process;
         cores_[i].result = {};
+        ++activeCores;
     }
 }

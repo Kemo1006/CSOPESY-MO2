@@ -7,6 +7,7 @@
 namespace {
 
 constexpr uint64_t TWO_POW_32 = 4294967296ULL;
+constexpr uint64_t MIN_CONFIG_MEMORY_SIZE = 2;
 
 bool parseNumber(const std::string& key, const std::string& value, uint64_t low, uint64_t high,
                  uint64_t& out, std::string& error) {
@@ -26,9 +27,9 @@ bool parseNumber(const std::string& key, const std::string& value, uint64_t low,
     return true;
 }
 
-bool parseMemory(const std::string& key, const std::string& value, uint64_t& out, std::string& error) {
-    if (!parseNumber(key, value, MIN_MEMORY_SIZE, MAX_MEMORY_SIZE, out, error)) return false;
-    if (!isValidMemorySize(out)) {
+bool parseConfigMemory(const std::string& key, const std::string& value, uint64_t& out, std::string& error) {
+    if (!parseNumber(key, value, MIN_CONFIG_MEMORY_SIZE, MAX_MEMORY_SIZE, out, error)) return false;
+    if ((out & (out - 1)) != 0) {
         error = "\"" + key + "\" must be a power of 2, got " + value + ".";
         return false;
     }
@@ -74,7 +75,7 @@ bool Config::load(const std::string& path, Config& out, std::string& error) {
             }
             config.scheduler = value;
         } else if (key == "quantum-cycles") {
-            if (!parseNumber(key, value, 1, TWO_POW_32, config.quantumCycles, error)) return false;
+            if (!parseNumber(key, value, 0, TWO_POW_32, config.quantumCycles, error)) return false;
         } else if (key == "batch-process-freq") {
             if (!parseNumber(key, value, 1, TWO_POW_32, config.batchProcessFreq, error)) return false;
         } else if (key == "min-ins") {
@@ -85,17 +86,22 @@ bool Config::load(const std::string& path, Config& out, std::string& error) {
             // The specs' table says "delays-per-exec"; its sample file says "delay-per-exec".
             if (!parseNumber(key, value, 0, TWO_POW_32, config.delayPerExec, error)) return false;
         } else if (key == "max-overall-mem") {
-            if (!parseMemory(key, value, config.maxOverallMem, error)) return false;
+            if (!parseConfigMemory(key, value, config.maxOverallMem, error)) return false;
         } else if (key == "mem-per-frame") {
-            if (!parseMemory(key, value, config.memPerFrame, error)) return false;
+            if (!parseConfigMemory(key, value, config.memPerFrame, error)) return false;
         } else if (key == "min-mem-per-proc") {
-            if (!parseMemory(key, value, config.minMemPerProc, error)) return false;
+            if (!parseConfigMemory(key, value, config.minMemPerProc, error)) return false;
         } else if (key == "max-mem-per-proc") {
-            if (!parseMemory(key, value, config.maxMemPerProc, error)) return false;
+            if (!parseConfigMemory(key, value, config.maxMemPerProc, error)) return false;
         } else {
             error = "Unknown parameter \"" + key + "\".";
             return false;
         }
+    }
+
+    if (config.isRoundRobin() && config.quantumCycles < 1) {
+        error = "\"quantum-cycles\" must be at least 1 for \"rr\" scheduler.";
+        return false;
     }
 
     if (config.minIns > config.maxIns) {

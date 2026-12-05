@@ -25,13 +25,15 @@ public:
     using Clock = std::chrono::system_clock;
 
     Process(int id, std::string name, uint64_t memoryBytes, std::vector<Instruction> program,
-            MemoryManager& memory);
+            MemoryManager& memory, bool customProcess = false, bool allowOvercommit = false);
     Process(const Process&) = delete;
     Process& operator=(const Process&) = delete;
 
     int id() const { return id_; }
     const std::string& name() const { return name_; }
     uint64_t memoryBytes() const { return memoryBytes_; }
+    bool isCustomProcess() const { return customProcess_; }
+    bool allowOvercommit() const { return allowOvercommit_; }
     Clock::time_point createdAt() const { return createdAt_; }
     uint64_t totalInstructions() const { return total_; }
 
@@ -78,6 +80,8 @@ private:
     const int id_;
     const std::string name_;
     const uint64_t memoryBytes_;
+    const bool customProcess_;
+    const bool allowOvercommit_;
     const std::vector<Instruction> program_;
     const uint64_t total_;
     const Clock::time_point createdAt_;

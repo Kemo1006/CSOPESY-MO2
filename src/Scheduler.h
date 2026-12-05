@@ -38,8 +38,10 @@ public:
     // if the name is already taken.
     std::shared_ptr<Process> createProcess(const std::string& name, uint64_t memoryBytes);
     std::shared_ptr<Process> createProcess(const std::string& name, uint64_t memoryBytes,
-                                           std::vector<Instruction> program);
+                                           std::vector<Instruction> program, bool customProcess = false,
+                                           bool allowOvercommit = false);
     std::shared_ptr<Process> findProcess(const std::string& name) const;
+    uint64_t rollDefaultMemorySize() const;
 
     // Return false if batch generation was already in the requested state.
     bool startGenerating();
@@ -62,7 +64,8 @@ private:
     void coreLoop(uint32_t coreId);
 
     std::shared_ptr<Process> admitLocked(const std::string& name, uint64_t memoryBytes,
-                                         std::vector<Instruction> program);
+                                         std::vector<Instruction> program, bool customProcess = false,
+                                         bool allowOvercommit = false);
     void generateBatchProcessLocked();
     void collectCoreResultsLocked();
     void countCoreTicksLocked();
@@ -71,7 +74,7 @@ private:
     size_t coresInUseLocked() const;
 
     const Config config_;
-    MemoryManager memory_;  // outlives every Process, which holds a reference to it
+    mutable MemoryManager memory_;  // outlives every Process, which holds a reference to it
 
     mutable std::mutex mutex_;
     std::unordered_map<std::string, std::shared_ptr<Process>> processes_;
